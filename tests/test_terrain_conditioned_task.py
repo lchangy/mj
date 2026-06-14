@@ -62,6 +62,10 @@ def test_rl_config_uses_terrain_conditioned_groups() -> None:
   assert policy_cfg["privileged_context_schedule"]["start_update"] == 500
   assert policy_cfg["privileged_context_schedule"]["duration_updates"] == 700
   assert policy_cfg["privileged_context_schedule"]["final"] == 0.0
+  assert policy_cfg["privileged_beta_initial_ratio"] == 1.0
+  assert policy_cfg["privileged_beta_schedule"]["start_update"] == 500
+  assert policy_cfg["privileged_beta_schedule"]["duration_updates"] == 700
+  assert policy_cfg["privileged_beta_schedule"]["final"] == 0.0
   assert policy_cfg["policy_obs_dim"] == 392
   assert policy_cfg["dims"]["one_step_obs_dim"] == 49
   assert policy_cfg["dims"]["history_len"] == 8
@@ -77,9 +81,38 @@ def test_rl_config_uses_terrain_conditioned_groups() -> None:
   assert policy_cfg["loss_schedule"]["final_scales"]["gate"] == 0.1
   assert policy_cfg["loss_schedule"]["final_scales"]["gate_balance"] == 0.2
   assert policy_cfg["loss_schedule"]["final_scales"]["beta_hat"] == 1.0
+  assert policy_cfg["loss_schedule"]["final_scales"]["height_recon"] == 1.0
+  assert policy_cfg["loss_schedule"]["final_scales"]["contact_recon"] == 1.0
   assert policy_cfg["loss_weights"]["context_u_decorr"] == 1.0e-3
   assert policy_cfg["loss_weights"]["beta_consistency"] == 1.0e-3
   assert policy_cfg["loss_weights"]["beta_hat"] == 0.1
+  assert policy_cfg["loss_weights"]["height_recon"] == 0.05
+  assert policy_cfg["loss_weights"]["contact_recon"] == 0.05
+  assert policy_cfg["height_map"]["enabled"]
+  assert policy_cfg["height_map"]["rows"] == 11
+  assert policy_cfg["height_map"]["cols"] == 17
+  assert policy_cfg["height_map"]["input_scale"] == 5.0
+  assert policy_cfg["contact_latent"]["enabled"]
+  assert policy_cfg["contact_latent"]["raw_dim"] == 24
+  assert policy_cfg["byol_aug"]["num_views"] == 4
+  assert policy_cfg["byol_aug"]["weak_views"] == 2
+  assert policy_cfg["byol_aug"]["strong_views"] == 2
+  assert policy_cfg["byol_aug"]["strong_aug_start_update"] == 100
+  assert policy_cfg["byol_aug"]["strong_aug_ramp_updates"] == 200
+  assert policy_cfg["byol_aug"]["temporal_truncation"]
+  assert policy_cfg["byol_aug"]["temporal_downsample"]
+  assert policy_cfg["byol_aug"]["geometry_scaling"]
+  assert policy_cfg["byol_relation"]["enabled"]
+  assert policy_cfg["byol_relation"]["weight"] == 0.2
+  assert policy_cfg["byol_relation"]["variance_weight"] == 0.02
+  assert policy_cfg["dims"]["z1_dim"] == 0
+  assert policy_cfg["dims"]["z3_dim"] == 24
+  assert policy_cfg["dims"]["height_scan_dim"] == 187
+  assert policy_cfg["dims"]["contact_raw_dim"] == 24
+  assert policy_cfg["slices"]["height_scan"] == {"start": 48, "dim": 187}
+  assert policy_cfg["slices"]["z2_target"] == {"start": 235, "dim": 8}
+  assert policy_cfg["slices"]["z3_contact_bits"] == {"start": 243, "dim": 24}
+  assert policy_cfg["slices"]["b_target"] == {"start": 267, "dim": 3}
 
 
 def test_runner_class_registered() -> None:
@@ -97,7 +130,6 @@ def test_env_config_observation_contract() -> None:
   assert set(critic_obs.terms) == {
     "critic_base",
     "height_scan",
-    "z1_target",
     "z2_target",
     "z3_target",
     "base_velocity_target",
@@ -142,11 +174,13 @@ def test_env_config_curriculum_and_randomization_contract() -> None:
 
   velocity_stages = cfg.curriculum["command_vel"].params["velocity_stages"]
   assert isinstance(velocity_stages[-1], terrain_mdp.VelocityRangeStage)
+  assert [stage.step for stage in velocity_stages] == [0, 300 * 24, 900 * 24]
   assert velocity_stages[-1].flat_lin_vel_x[1] > 2.0
   assert velocity_stages[-1].nonflat_lin_vel_x[1] < 1.5
 
   wrench_stages = cfg.curriculum["flat_wrench_disturbance"].params["wrench_stages"]
   assert isinstance(wrench_stages[-1], terrain_mdp.WrenchStage)
+  assert [stage.step for stage in wrench_stages] == [0, 300 * 24, 900 * 24]
   assert wrench_stages[0].force_range == (0.0, 0.0)
   assert wrench_stages[-1].force_range == (-16.0, 16.0)
   assert wrench_stages[-1].torque_range == (-1.6, 1.6)
@@ -249,6 +283,7 @@ def test_terrain_conditioned_models_match_observation_contract() -> None:
   assert not onnx_backbone.training
   assert onnx_actor(torch.zeros(1, 392)).shape == (1, 12)
   assert onnx_actor.forward_estimated_beta(torch.zeros(1, 392)).shape == (1, 12)
+  assert onnx_actor.forward_observed_beta(torch.zeros(1, 392)).shape == (1, 12)
   assert onnx_actor.beta_hat_prob(torch.zeros(1, 392)).shape == (1, 4)
 
   assert actor.terrain_backbone.context_u_routing == "separated"
@@ -256,6 +291,7 @@ def test_terrain_conditioned_models_match_observation_contract() -> None:
   assert actor.terrain_backbone.context_conditioning == "history_only"
   assert actor.terrain_backbone.beta_dropout_prob == 0.25
   assert actor.terrain_backbone.privileged_context_ratio == 1.0
+  assert actor.terrain_backbone.privileged_beta_ratio == 1.0
   assert actor.terrain_backbone.use_obs_dyn_encoder_in_policy
   assert actor.terrain_backbone.base_input_mode == "policy_state_command"
   assert actor.terrain_backbone.expert_input_dim == 128
@@ -263,6 +299,22 @@ def test_terrain_conditioned_models_match_observation_contract() -> None:
   assert isinstance(actor.terrain_backbone.shared_lstm, torch.nn.LSTM)
   assert actor.terrain_backbone.shared_lstm.input_size == 42
   assert actor.terrain_backbone.shared_lstm.hidden_size == 128
+  assert actor.terrain_backbone.height_map_rows == 11
+  assert actor.terrain_backbone.height_map_cols == 17
+  assert actor.terrain_backbone.dims.height_scan_dim == 187
+  assert actor.terrain_backbone.dims.z1_dim == 0
+  assert actor.terrain_backbone.dims.z3_dim == 24
+  assert actor.terrain_backbone.dims.contact_raw_dim == 24
+  assert actor.terrain_backbone.byol_num_views == 4
+  assert actor.terrain_backbone.byol_weak_views == 2
+  assert actor.terrain_backbone.byol_strong_views == 2
+  assert actor.terrain_backbone.byol_relation_enabled
+  assert actor.terrain_backbone.byol_relation_weight == 0.2
+  assert actor.terrain_backbone.byol_variance_weight == 0.02
+  assert hasattr(actor.terrain_backbone, "height_map_encoder")
+  assert hasattr(actor.terrain_backbone, "height_map_decoder")
+  assert hasattr(actor.terrain_backbone, "z3_contact_encoder")
+  assert hasattr(actor.terrain_backbone, "z3_contact_decoder")
   assert not hasattr(actor.terrain_backbone, "explicit_estimator_lstm")
   assert not hasattr(actor.terrain_backbone, "u_lstm")
   assert hasattr(actor.terrain_backbone, "target_shared_lstm")
@@ -273,6 +325,10 @@ def test_terrain_conditioned_models_match_observation_contract() -> None:
   assert hasattr(actor.terrain_backbone, "next_predictor")
   assert hasattr(actor.terrain_backbone, "beta_hat_head")
   assert actor.terrain_backbone.forward_estimated_beta(torch.zeros(2, 392)).shape == (
+    2,
+    12,
+  )
+  assert actor.terrain_backbone.forward_observed_beta(torch.zeros(2, 392)).shape == (
     2,
     12,
   )
@@ -296,14 +352,14 @@ def test_terrain_conditioned_models_match_observation_contract() -> None:
   probe_actor[0, current_offset + 9] = 1.0
   probe_actor[1, current_offset + 11] = 1.0
   probe_aux = actor.auxiliary_outputs(probe_obs)
-  for key in ("z1_hat", "z2_hat", "z3_hat", "b_hat"):
+  for key in ("z2_hat", "z3_hat", "b_hat"):
     assert torch.allclose(probe_aux[key][0], probe_aux[key][1])
 
   aux_outputs = actor.auxiliary_outputs(obs)
-  assert aux_outputs["estimator"].shape == (2, 16)
-  assert aux_outputs["z1_hat"].shape == (2, 8)
+  assert aux_outputs["estimator"].shape == (2, 32)
+  assert aux_outputs["z1_hat"].shape == (2, 0)
   assert aux_outputs["z2_hat"].shape == (2, 8)
-  assert aux_outputs["z3_hat"].shape == (2, 16)
+  assert aux_outputs["z3_hat"].shape == (2, 24)
   assert aux_outputs["b_hat"].shape == (2, 3)
   assert aux_outputs["u_dyn"].shape == (2, 8)
   assert aux_outputs["u_ssl"].shape == (2, 8)
@@ -314,24 +370,69 @@ def test_terrain_conditioned_models_match_observation_contract() -> None:
   assert aux_outputs["obs_dyn"].shape == (2, 32)
   assert aux_outputs["context"].shape == (2, 35)
   assert aux_outputs["policy_context"].shape == (2, 35)
+  assert aux_outputs["height_map_z2_target"].shape == (2, 8)
+  assert aux_outputs["height_map_recon"].shape == (2, 187)
+  assert aux_outputs["height_scan_target"].shape == (2, 187)
+  assert aux_outputs["z3_contact_target"].shape == (2, 24)
+  assert aux_outputs["z3_contact_logits"].shape == (2, 24)
+  assert aux_outputs["z3_contact_bits"].shape == (2, 24)
   assert aux_outputs["privileged_context_ratio"].shape == ()
+  assert aux_outputs["privileged_beta_ratio"].shape == ()
   assert aux_outputs["privileged_context_available"].shape == ()
   assert aux_outputs["teacher_context_error"].shape == ()
   assert aux_outputs["beta_hat_logits"].shape == (2, 4)
   assert aux_outputs["beta_hat_prob"].shape == (2, 4)
   assert aux_outputs["beta_hat_id"].shape == (2,)
   assert aux_outputs["beta_hat_confidence"].shape == (2,)
-  assert aux_outputs["gate_logits"].shape == (2, 4)
-  assert aux_outputs["gate"].shape == (2, 4)
+  assert aux_outputs["gate_logits"].shape == (2, 3)
+  assert aux_outputs["gate"].shape == (2, 3)
   assert aux_outputs["base_mean"].shape == (2, 12)
   assert aux_outputs["residual_mean"].shape == (2, 12)
 
   teacher_obs = obs.clone()
   teacher_critic = torch.as_tensor(teacher_obs["critic"])
-  teacher_critic[:, 235:270] = 1.0
+  teacher_critic[:, 48:235] = torch.linspace(-5.0, 5.0, 187).repeat(2, 1)
+  teacher_critic[:, 243:267] = torch.tensor(
+    [
+      1.0,
+      0.0,
+      1.0,
+      0.0,
+      0.0,
+      1.0,
+      0.0,
+      1.0,
+      1.0,
+      1.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      1.0,
+      0.0,
+      1.0,
+      0.0,
+      1.0,
+      0.0,
+      1.0,
+      1.0,
+      1.0,
+      0.0,
+    ]
+  )
+  teacher_critic[:, 267:270] = 1.0
   actor.set_privileged_context_ratio(1.0)
   teacher_aux = actor.auxiliary_outputs(teacher_obs)
-  assert torch.allclose(teacher_aux["policy_context"], torch.ones(2, 35))
+  assert torch.allclose(
+    teacher_aux["policy_context"][:, :8],
+    teacher_aux["height_map_z2_target"],
+  )
+  assert torch.allclose(
+    teacher_aux["policy_context"][:, 8:32],
+    teacher_aux["z3_contact_target"],
+  )
+  assert torch.allclose(teacher_aux["policy_context"][:, 32:], torch.ones(2, 3))
+  assert not torch.allclose(teacher_aux["policy_context"][:, :8], torch.ones(2, 8))
   teacher_action = actor(teacher_obs)
   actor.set_privileged_context_ratio(0.0)
   student_aux = actor.auxiliary_outputs(teacher_obs)
@@ -355,9 +456,16 @@ def test_terrain_conditioned_models_match_observation_contract() -> None:
   assert "aux/context_u_decorr" in metrics
   assert "aux/beta_consistency" in metrics
   assert "aux/beta_hat" in metrics
+  assert "aux/height_recon" in metrics
+  assert "aux/contact_recon" in metrics
+  assert "aux/byol_pair" in metrics
+  assert "aux/byol_relation" in metrics
+  assert "aux/byol_variance" in metrics
   assert "aux_scale/gate_balance" in metrics
   assert "aux_scale/beta_consistency" in metrics
   assert "aux_scale/beta_hat" in metrics
+  assert "aux_scale/height_recon" in metrics
+  assert "aux_scale/contact_recon" in metrics
   assert "aux_scale/gate" in metrics
   assert "terrain/gate_entropy" in metrics
   assert "terrain/gate_dead_expert_count" in metrics
@@ -371,12 +479,34 @@ def test_terrain_conditioned_models_match_observation_contract() -> None:
   assert "terrain/beta_hat_confidence" in metrics
   assert "terrain/beta_hat_entropy" in metrics
   assert "terrain/privileged_context_ratio" in metrics
+  assert "terrain/privileged_beta_ratio" in metrics
   assert "terrain/privileged_context_available" in metrics
   assert "terrain/teacher_context_mse" in metrics
+  assert "terrain/height_recon_mse" in metrics
+  assert "terrain/height_map_z2_target_norm" in metrics
+  assert "terrain/height_map_recon_abs" in metrics
+  assert "terrain/height_scan_target_abs" in metrics
+  assert "terrain/contact_recon_bce" in metrics
+  assert "terrain/contact_z3_target_norm" in metrics
+  assert "terrain/contact_bit_rate" in metrics
+  assert "terrain/contact_recon_prob" in metrics
+  assert "terrain/byol_num_views" in metrics
+  assert "terrain/byol_strong_aug_ratio" in metrics
+  assert "terrain/byol_relation_weight" in metrics
   assert "terrain/policy_context_norm" in metrics
   assert "terrain/base_action_norm" in metrics
   assert "terrain/residual_action_norm" in metrics
   assert "terrain/beta_0_expert_0_mean" in metrics
+  assert metrics["terrain/byol_num_views"].item() == 4.0
+  assert metrics["terrain/byol_strong_aug_ratio"].item() == 0.0
+  actor.set_update_count(250)
+  _, ramp_metrics = actor.auxiliary_losses(
+    obs_flat=actor_tensor,
+    next_obs_flat=actor_tensor + 0.01,
+    critic_obs_flat=critic_tensor,
+    actions_flat=torch.zeros(2, 12),
+  )
+  assert ramp_metrics["terrain/byol_strong_aug_ratio"].item() == 0.75
 
 
 def test_terrain_ppo_caches_next_observations_and_updates_aux() -> None:
@@ -461,14 +591,30 @@ def test_terrain_ppo_caches_next_observations_and_updates_aux() -> None:
   assert "aux/context_u_decorr" in metrics
   assert "aux/beta_consistency" in metrics
   assert "aux/beta_hat" in metrics
+  assert "aux/height_recon" in metrics
+  assert "aux/contact_recon" in metrics
+  assert "aux/byol_pair" in metrics
+  assert "aux/byol_relation" in metrics
+  assert "aux/byol_variance" in metrics
   assert metrics["schedule/gate_temperature"] == 2.0
   assert metrics["schedule/residual_scale"] == 0.1
   assert metrics["schedule/privileged_context_ratio"] == 1.0
+  assert metrics["schedule/privileged_beta_ratio"] == 1.0
   assert metrics["schedule/learning_phase"] == 0.0
   assert "aux/gate_beta_balance" in metrics
+  assert "terrain/est_z2_mse" in metrics
+  assert "terrain/beta_0_frac" in metrics
+  assert "terrain/gate_expert_0_mean" in metrics
+  assert "learning_rate" in metrics
+  assert "aux/weighted" not in metrics
+  assert "aux_scale/gate" not in metrics
+  assert "terrain/u_norm" not in metrics
+  assert "terrain/height_map_recon_abs" not in metrics
+  assert "terrain/beta_0_expert_0_mean" not in metrics
   saved = alg.save()
   assert saved["terrain_state"]["update_count"] == alg.update_count
   assert saved["terrain_state"]["learning_stage"] == "auto"
+  assert actor.terrain_backbone.current_update_count == 0
   assert not torch.equal(before, after)
   assert alg.next_observations is None
 
@@ -535,6 +681,7 @@ def test_terrain_learning_stage_modes_and_checkpoint_categories(
     cast(TerrainActorModel, privileged_alg.actor)
   )
   assert privileged_metrics["schedule/privileged_context_ratio"] == 1.0
+  assert privileged_metrics["schedule/privileged_beta_ratio"] == 1.0
   assert privileged_alg.checkpoint_phase() == "privileged"
 
   student_alg = make_alg("student")
@@ -542,6 +689,7 @@ def test_terrain_learning_stage_modes_and_checkpoint_categories(
     cast(TerrainActorModel, student_alg.actor)
   )
   assert student_metrics["schedule/privileged_context_ratio"] == 0.0
+  assert student_metrics["schedule/privileged_beta_ratio"] == 0.0
   assert student_alg.checkpoint_phase() == "student"
 
   annealing_alg = make_alg("annealing")
@@ -552,6 +700,7 @@ def test_terrain_learning_stage_modes_and_checkpoint_categories(
   assert annealing_metrics["schedule/learning_phase"] == 1.0
   assert annealing_alg.checkpoint_phase() == "annealing"
   assert 0.0 < annealing_metrics["schedule/privileged_context_ratio"] < 1.0
+  assert 0.0 < annealing_metrics["schedule/privileged_beta_ratio"] < 1.0
 
   runner = TerrainConditionedOnPolicyRunner.__new__(TerrainConditionedOnPolicyRunner)
   runner_any = cast(Any, runner)
@@ -570,3 +719,19 @@ def test_terrain_learning_stage_modes_and_checkpoint_categories(
   runner.save(str(checkpoint))
   assert checkpoint.exists()
   assert (tmp_path / "student" / "model_3.pt").exists()
+  transfer_checkpoint = tmp_path / "transfer_model_3.pt"
+  phase_transfer_checkpoint = tmp_path / "student" / "transfer_model_3.pt"
+  assert transfer_checkpoint.exists()
+  assert phase_transfer_checkpoint.exists()
+  transfer = torch.load(transfer_checkpoint, weights_only=False)
+  assert transfer["format"] == "mjlab_terrain_transfer_v1"
+  assert transfer["phase"] == "student"
+  assert "backbone" in transfer
+  assert "representation" in transfer
+  assert "policy_head" in transfer
+  assert "obs_norm" in transfer
+  assert "height_map_encoder" in transfer["representation"]
+  assert "height_map_decoder" in transfer["representation"]
+  assert "z3_contact_encoder" in transfer["representation"]
+  assert "z3_contact_decoder" in transfer["representation"]
+  assert transfer["config"]["num_experts"] == 3

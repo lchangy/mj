@@ -109,6 +109,18 @@ def _safe_contact_terms(
   return contact, force_z, slip_speed
 
 
+def _contact_bits(env: ManagerBasedRlEnv, sensor_name: str | None) -> torch.Tensor:
+  if sensor_name is None:
+    return torch.zeros(env.num_envs, 0, device=env.device)
+  sensor = env.scene[sensor_name]
+  assert isinstance(sensor, ContactSensor)
+  found = sensor.data.found
+  if found is None:
+    return torch.zeros(env.num_envs, len(sensor.primary_names), device=env.device)
+  found = found.reshape(env.num_envs, len(sensor.primary_names), -1)
+  return found.any(dim=-1).float()
+
+
 def terrain_critic_base(
   env: ManagerBasedRlEnv,
   command_name: str,
@@ -179,13 +191,38 @@ def z2_target(
 
 def z3_target(
   env: ManagerBasedRlEnv,
-  sensor_name: str,
-  z_dim: int = 16,
+  sensor_name: str | None = None,
+  z_dim: int = 24,
+  feet_sensor_name: str | None = None,
+  thigh_sensor_name: str | None = None,
+  shank_sensor_name: str | None = None,
+  trunk_sensor_name: str | None = None,
+  self_collision_sensor_name: str | None = None,
 ) -> torch.Tensor:
-  """Contact target with contact flags, vertical forces, and slip placeholders."""
+  """Semantic body-contact bit vector for the contact latent teacher."""
   target = torch.zeros(env.num_envs, z_dim, device=env.device)
-  contact, force_z, slip_speed = _safe_contact_terms(env, sensor_name)
-  tokens = torch.cat((contact, force_z, slip_speed), dim=-1)
+  feet_name = feet_sensor_name or sensor_name
+  feet = _contact_bits(env, feet_name)
+  thigh = _contact_bits(env, thigh_sensor_name)
+  shank = _contact_bits(env, shank_sensor_name)
+  trunk = _contact_bits(env, trunk_sensor_name)
+  self_collision = _contact_bits(env, self_collision_sensor_name)
+  summaries = tuple(
+    bits.any(dim=-1, keepdim=True)
+    for bits in (feet, thigh, shank, trunk)
+    if bits.shape[-1] > 0
+  )
+  summary_bits = (
+    torch.cat(summaries, dim=-1)
+    if summaries
+    else torch.zeros(env.num_envs, 0, device=env.device)
+  )
+  self_any = (
+    self_collision.any(dim=-1, keepdim=True)
+    if self_collision.shape[-1] > 0
+    else torch.zeros(env.num_envs, 0, device=env.device)
+  )
+  tokens = torch.cat((feet, thigh, shank, trunk, self_any, summary_bits), dim=-1)
   width = min(z_dim, tokens.shape[-1])
   target[:, :width] = tokens[:, :width]
   return target

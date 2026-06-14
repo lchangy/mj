@@ -149,6 +149,8 @@ class _TerrainPolicyDims:
   u_ssl_dim: int
   u_dim: int
   obs_enc_dim: int
+  height_scan_dim: int
+  contact_raw_dim: int
 
   @property
   def context_dim(self) -> int:
@@ -193,6 +195,7 @@ class _TerrainBackboneOutput:
   obs_dyn: torch.Tensor
   beta_keep_fraction: torch.Tensor
   privileged_context_ratio: torch.Tensor
+  privileged_beta_ratio: torch.Tensor
   privileged_context_available: torch.Tensor
   teacher_context_error: torch.Tensor
 
@@ -265,6 +268,8 @@ class _TerrainActorBackbone(nn.Module):
       u_ssl_dim=u_ssl_dim,
       u_dim=u_dim,
       obs_enc_dim=int(dims_cfg.get("obs_enc_dim", 32)),
+      height_scan_dim=int(dims_cfg.get("height_scan_dim", 187)),
+      contact_raw_dim=int(dims_cfg.get("contact_raw_dim", 24)),
     )
     if self.dims.u_dim != self.dims.u_dyn_dim + self.dims.u_ssl_dim:
       raise ValueError(
@@ -274,14 +279,80 @@ class _TerrainActorBackbone(nn.Module):
     self.slices = terrain_policy_cfg.get("slices", {})
     self.loss_weights = terrain_policy_cfg.get("loss_weights", {})
     self.estimator_loss_weights = terrain_policy_cfg.get("estimator_loss_weights", {})
+    height_map_cfg = terrain_policy_cfg.get("height_map", {})
+    contact_latent_cfg = terrain_policy_cfg.get("contact_latent", {})
+    self.height_map_enabled = bool(height_map_cfg.get("enabled", True))
+    self.height_map_rows = int(height_map_cfg.get("rows", 11))
+    self.height_map_cols = int(height_map_cfg.get("cols", 17))
+    self.height_map_input_scale = float(height_map_cfg.get("input_scale", 5.0))
+    if self.height_map_rows * self.height_map_cols != self.dims.height_scan_dim:
+      raise ValueError(
+        "Terrain height_map rows * cols must match height_scan_dim, got "
+        f"{self.height_map_rows} * {self.height_map_cols} != "
+        f"{self.dims.height_scan_dim}."
+      )
+    self.contact_latent_enabled = bool(contact_latent_cfg.get("enabled", True))
+    self.contact_raw_dim = int(
+      contact_latent_cfg.get("raw_dim", self.dims.contact_raw_dim)
+    )
+    if self.contact_raw_dim != self.dims.contact_raw_dim:
+      raise ValueError(
+        "Terrain contact_latent raw_dim must match dims.contact_raw_dim, got "
+        f"{self.contact_raw_dim} != {self.dims.contact_raw_dim}."
+      )
     self.num_experts = int(terrain_policy_cfg.get("num_experts", 4))
     self.gate_temperature = float(terrain_policy_cfg.get("gate_temperature", 1.0))
     self.privileged_context_ratio = float(
       terrain_policy_cfg.get("privileged_context_initial_ratio", 0.0)
     )
+    self.privileged_beta_ratio = float(
+      terrain_policy_cfg.get("privileged_beta_initial_ratio", 1.0)
+    )
     self.gate_env_alpha = float(terrain_policy_cfg.get("gate_env_alpha", 0.25))
     self.byol_aug_noise_std = float(terrain_policy_cfg.get("byol_aug_noise_std", 0.01))
     self.byol_aug_dropout = float(terrain_policy_cfg.get("byol_aug_dropout", 0.0))
+    byol_aug_cfg = terrain_policy_cfg.get("byol_aug", {})
+    byol_relation_cfg = terrain_policy_cfg.get("byol_relation", {})
+    self.byol_num_views = max(int(byol_aug_cfg.get("num_views", 2)), 2)
+    self.byol_weak_views = max(int(byol_aug_cfg.get("weak_views", 2)), 1)
+    self.byol_strong_views = max(
+      int(byol_aug_cfg.get("strong_views", self.byol_num_views - 2)),
+      0,
+    )
+    self.byol_gaussian_noise = bool(byol_aug_cfg.get("gaussian_noise", True))
+    self.byol_bias_noise = bool(byol_aug_cfg.get("bias_noise", True))
+    self.byol_temporal_truncation = bool(byol_aug_cfg.get("temporal_truncation", True))
+    self.byol_geometry_scaling = bool(byol_aug_cfg.get("geometry_scaling", True))
+    self.byol_temporal_downsample = bool(byol_aug_cfg.get("temporal_downsample", True))
+    self.byol_min_keep_len = max(int(byol_aug_cfg.get("min_keep_len", 5)), 1)
+    self.byol_max_downsample_stride = max(
+      int(byol_aug_cfg.get("max_downsample_stride", 2)),
+      1,
+    )
+    self.byol_strong_aug_start_update = int(
+      byol_aug_cfg.get("strong_aug_start_update", 100)
+    )
+    self.byol_strong_aug_ramp_updates = max(
+      int(byol_aug_cfg.get("strong_aug_ramp_updates", 200)),
+      1,
+    )
+    self.byol_weak_noise_std = float(
+      byol_aug_cfg.get("weak_noise_std", self.byol_aug_noise_std)
+    )
+    self.byol_strong_noise_std = float(
+      byol_aug_cfg.get("strong_noise_std", max(self.byol_aug_noise_std, 0.03))
+    )
+    self.byol_bias_noise_std = float(byol_aug_cfg.get("bias_noise_std", 0.01))
+    self.byol_scale_jitter = float(byol_aug_cfg.get("scale_jitter", 0.08))
+    self.byol_gravity_tilt_std = float(byol_aug_cfg.get("gravity_tilt_std", 0.015))
+    self.byol_relation_enabled = bool(byol_relation_cfg.get("enabled", True))
+    self.byol_relation_temperature = float(byol_relation_cfg.get("temperature", 0.2))
+    self.byol_relation_weight = float(byol_relation_cfg.get("weight", 0.2))
+    self.byol_variance_weight = float(byol_relation_cfg.get("variance_weight", 0.02))
+    self.byol_variance_target_std = float(
+      byol_relation_cfg.get("variance_target_std", 0.5)
+    )
+    self.current_update_count = 0
     self.context_u_routing = str(
       terrain_policy_cfg.get("context_u_routing", "separated")
     )
@@ -325,10 +396,52 @@ class _TerrainActorBackbone(nn.Module):
       (128,),
       activation,
     )
-    self.z1_head = MLP(context_adapter_dim, self.dims.z1_dim, (128, 64), activation)
+    self.z1_head = (
+      MLP(context_adapter_dim, self.dims.z1_dim, (128, 64), activation)
+      if self.dims.z1_dim > 0
+      else nn.Identity()
+    )
     self.z2_head = MLP(context_adapter_dim, self.dims.z2_dim, (128, 64), activation)
     self.z3_head = MLP(context_adapter_dim, self.dims.z3_dim, (128, 64), activation)
     self.b_head = MLP(context_adapter_dim, self.dims.b_dim, (128, 64), activation)
+    height_conv_channels = int(height_map_cfg.get("conv_channels", 16))
+    height_latent_hidden_dim = int(height_map_cfg.get("latent_hidden_dim", 64))
+    self.height_map_encoder = nn.Sequential(
+      nn.Conv2d(1, height_conv_channels, kernel_size=3, padding=1),
+      _activation(activation),
+      nn.Conv2d(
+        height_conv_channels,
+        height_conv_channels,
+        kernel_size=3,
+        padding=1,
+      ),
+      _activation(activation),
+      nn.Flatten(),
+      nn.Linear(
+        height_conv_channels * self.height_map_rows * self.height_map_cols,
+        height_latent_hidden_dim,
+      ),
+      _activation(activation),
+      nn.Linear(height_latent_hidden_dim, self.dims.z2_dim),
+    )
+    self.height_map_decoder = MLP(
+      self.dims.z2_dim,
+      self.dims.height_scan_dim,
+      tuple(height_map_cfg.get("decoder_hidden_dims", (64, 128))),
+      activation,
+    )
+    self.z3_contact_encoder = MLP(
+      self.dims.contact_raw_dim,
+      self.dims.z3_dim,
+      tuple(contact_latent_cfg.get("encoder_hidden_dims", (64,))),
+      activation,
+    )
+    self.z3_contact_decoder = MLP(
+      self.dims.z3_dim,
+      self.dims.contact_raw_dim,
+      tuple(contact_latent_cfg.get("decoder_hidden_dims", (64,))),
+      activation,
+    )
     beta_hat_hidden_dims = tuple(
       terrain_policy_cfg.get("beta_hat_hidden_dims", (128, 64))
     )
@@ -545,21 +658,103 @@ class _TerrainActorBackbone(nn.Module):
   def _select_command(self, current: torch.Tensor) -> torch.Tensor:
     return _slice_tensor(current, self.slices.get("command"), name="command")
 
+  def _select_height_scan(self, critic_obs: torch.Tensor) -> torch.Tensor:
+    return _slice_tensor(critic_obs, self.slices.get("height_scan"), name="height_scan")
+
   def _select_beta_id(self, current: torch.Tensor) -> torch.Tensor:
     beta = _slice_tensor(current, self.slices.get("beta"), name="beta")
     if beta.shape[-1] == 1:
       return beta.squeeze(-1).round().long()
     return torch.argmax(beta, dim=-1)
 
+  def _height_map_target(
+    self,
+    critic_obs: torch.Tensor | None,
+  ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
+    if critic_obs is None or not self.height_map_enabled:
+      return None
+    height_scan = self._select_height_scan(critic_obs)
+    leading_shape = height_scan.shape[:-1]
+    height_scan_flat = height_scan.reshape(-1, self.dims.height_scan_dim)
+    scale = max(abs(self.height_map_input_scale), 1.0e-6)
+    height_scan_norm = torch.clamp(height_scan_flat / scale, -1.0, 1.0)
+    height_map = height_scan_norm.reshape(
+      -1,
+      1,
+      self.height_map_rows,
+      self.height_map_cols,
+    )
+    z2_latent_flat = self.height_map_encoder(height_map)
+    height_recon_flat = self.height_map_decoder(z2_latent_flat)
+    z2_latent = z2_latent_flat.reshape(*leading_shape, self.dims.z2_dim)
+    height_recon = height_recon_flat.reshape(*leading_shape, self.dims.height_scan_dim)
+    height_scan_target = height_scan_norm.reshape(
+      *leading_shape,
+      self.dims.height_scan_dim,
+    )
+    return z2_latent, height_recon, height_scan_target
+
+  def _contact_latent_target(
+    self,
+    critic_obs: torch.Tensor | None,
+  ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
+    if critic_obs is None or not self.contact_latent_enabled:
+      return None
+    contact_bits = _slice_tensor(
+      critic_obs,
+      self.slices.get("z3_contact_bits", self.slices.get("z3_target")),
+      name="z3_contact_bits",
+    )
+    leading_shape = contact_bits.shape[:-1]
+    contact_bits_flat = contact_bits.reshape(-1, self.dims.contact_raw_dim)
+    z3_latent_flat = self.z3_contact_encoder(contact_bits_flat)
+    contact_logits_flat = self.z3_contact_decoder(z3_latent_flat)
+    z3_latent = z3_latent_flat.reshape(*leading_shape, self.dims.z3_dim)
+    contact_logits = contact_logits_flat.reshape(
+      *leading_shape,
+      self.dims.contact_raw_dim,
+    )
+    contact_target = contact_bits_flat.reshape(
+      *leading_shape,
+      self.dims.contact_raw_dim,
+    )
+    return z3_latent, contact_logits, contact_target
+
   def _split_targets(
     self, critic_obs: torch.Tensor | None
   ) -> dict[str, torch.Tensor] | None:
     if critic_obs is None:
       return None
+    if self.dims.z1_dim > 0:
+      z1_target = _slice_tensor(
+        critic_obs,
+        self.slices.get("z1_target"),
+        name="z1_target",
+      )
+    else:
+      z1_target = critic_obs.new_zeros(*critic_obs.shape[:-1], 0)
+    height_map_target = self._height_map_target(critic_obs)
+    if height_map_target is None:
+      z2_target = _slice_tensor(
+        critic_obs,
+        self.slices.get("z2_target"),
+        name="z2_target",
+      )
+    else:
+      z2_target = height_map_target[0]
+    contact_latent_target = self._contact_latent_target(critic_obs)
+    if contact_latent_target is None:
+      z3_target = _slice_tensor(
+        critic_obs,
+        self.slices.get("z3_target"),
+        name="z3_target",
+      )
+    else:
+      z3_target = contact_latent_target[0]
     return {
-      "z1": _slice_tensor(critic_obs, self.slices.get("z1_target"), name="z1_target"),
-      "z2": _slice_tensor(critic_obs, self.slices.get("z2_target"), name="z2_target"),
-      "z3": _slice_tensor(critic_obs, self.slices.get("z3_target"), name="z3_target"),
+      "z1": z1_target,
+      "z2": z2_target,
+      "z3": z3_target,
       "b": _slice_tensor(critic_obs, self.slices.get("b_target"), name="b_target"),
     }
 
@@ -588,7 +783,10 @@ class _TerrainActorBackbone(nn.Module):
     torch.Tensor,
   ]:
     context_hidden = self.context_adapter(shared_hidden)
-    z1_hat = self.z1_head(context_hidden)
+    if self.dims.z1_dim > 0:
+      z1_hat = self.z1_head(context_hidden)
+    else:
+      z1_hat = context_hidden.new_zeros(context_hidden.shape[0], 0)
     z2_hat = self.z2_head(context_hidden)
     z3_hat = self.z3_head(context_hidden)
     b_hat = self.b_head(context_hidden)
@@ -615,6 +813,180 @@ class _TerrainActorBackbone(nn.Module):
     u_hidden = self.target_u_ssl_adapter(shared_out[:, -1])
     return self.target_u_ssl_norm(self.target_u_ssl_head(u_hidden))
 
+  def _byol_strong_aug_ratio(self) -> float:
+    progress = (
+      self.current_update_count - self.byol_strong_aug_start_update
+    ) / self.byol_strong_aug_ramp_updates
+    return float(min(max(progress, 0.0), 1.0))
+
+  def _feature_noise_scale(
+    self,
+    history_u: torch.Tensor,
+    base_std: float,
+  ) -> torch.Tensor:
+    scales = history_u.new_full((self.dims.obs_u_dim,), base_std)
+    scales[0:3] = base_std
+    scales[3:6] = base_std * 0.35
+    scales[6:18] = base_std * 0.75
+    scales[18:30] = base_std * 1.25
+    scales[30:42] = base_std
+    return scales.view(1, 1, -1)
+
+  def _apply_byol_noise(
+    self,
+    history_u: torch.Tensor,
+    *,
+    strength: float,
+  ) -> torch.Tensor:
+    if not self.byol_gaussian_noise and not self.byol_bias_noise:
+      return history_u
+    base_std = self.byol_weak_noise_std + strength * (
+      self.byol_strong_noise_std - self.byol_weak_noise_std
+    )
+    scales = self._feature_noise_scale(history_u, base_std)
+    out = history_u
+    if self.byol_gaussian_noise and base_std > 0.0:
+      out = out + torch.randn_like(out) * scales
+    if self.byol_bias_noise and self.byol_bias_noise_std > 0.0:
+      bias_scale = self._feature_noise_scale(
+        history_u,
+        self.byol_bias_noise_std * (0.5 + 0.5 * strength),
+      )
+      out = (
+        out
+        + torch.randn(
+          history_u.shape[0],
+          1,
+          history_u.shape[-1],
+          dtype=history_u.dtype,
+          device=history_u.device,
+        )
+        * bias_scale
+      )
+    return out
+
+  def _apply_temporal_truncation(
+    self,
+    history_u: torch.Tensor,
+    *,
+    strength: float,
+  ) -> torch.Tensor:
+    if not self.byol_temporal_truncation or strength <= 0.0:
+      return history_u
+    seq_len = history_u.shape[1]
+    min_keep = min(max(self.byol_min_keep_len, 1), seq_len)
+    dynamic_min_keep = int(round(seq_len - strength * (seq_len - min_keep)))
+    dynamic_min_keep = min(max(dynamic_min_keep, min_keep), seq_len)
+    keep_len = int(
+      torch.randint(
+        dynamic_min_keep,
+        seq_len + 1,
+        (),
+        device=history_u.device,
+      ).item()
+    )
+    if keep_len >= seq_len:
+      return history_u
+    start = int(
+      torch.randint(0, seq_len - keep_len + 1, (), device=history_u.device).item()
+    )
+    end = start + keep_len
+    out = history_u.clone()
+    out[:, :start] = history_u[:, start : start + 1]
+    out[:, end:] = history_u[:, end - 1 : end]
+    return out
+
+  def _temporal_resample(
+    self, history_u: torch.Tensor, indices: torch.Tensor
+  ) -> torch.Tensor:
+    sampled = history_u.index_select(1, indices)
+    if sampled.shape[1] == history_u.shape[1]:
+      return sampled
+    sampled_t = sampled.transpose(1, 2)
+    restored = F.interpolate(
+      sampled_t,
+      size=history_u.shape[1],
+      mode="linear",
+      align_corners=True,
+    )
+    return restored.transpose(1, 2)
+
+  def _apply_temporal_downsample(
+    self,
+    history_u: torch.Tensor,
+    *,
+    strength: float,
+  ) -> torch.Tensor:
+    if (
+      not self.byol_temporal_downsample
+      or strength <= 0.0
+      or self.byol_max_downsample_stride <= 1
+      or history_u.shape[1] < 3
+    ):
+      return history_u
+    stride = 1 + int(round(strength * (self.byol_max_downsample_stride - 1)))
+    stride = min(max(stride, 1), self.byol_max_downsample_stride)
+    if stride <= 1:
+      return history_u
+    offset = int(torch.randint(0, stride, (), device=history_u.device).item())
+    indices = torch.arange(offset, history_u.shape[1], stride, device=history_u.device)
+    if indices.numel() < 2:
+      indices = torch.tensor([0, history_u.shape[1] - 1], device=history_u.device)
+    return self._temporal_resample(history_u, indices)
+
+  def _apply_geometry_scaling(
+    self,
+    history_u: torch.Tensor,
+    *,
+    strength: float,
+  ) -> torch.Tensor:
+    if not self.byol_geometry_scaling or strength <= 0.0:
+      return history_u
+    out = history_u.clone()
+    batch_size = history_u.shape[0]
+    scale_jitter = self.byol_scale_jitter * strength
+    leg_scale = (
+      1.0
+      + (
+        torch.rand(batch_size, 1, 4, 1, dtype=history_u.dtype, device=history_u.device)
+        * 2.0
+        - 1.0
+      )
+      * scale_jitter
+    )
+    for start in (6, 18, 30):
+      group = out[:, :, start : start + 12].reshape(batch_size, -1, 4, 3)
+      out[:, :, start : start + 12] = (group * leg_scale).reshape(
+        batch_size,
+        -1,
+        12,
+      )
+    ang_scale = (
+      1.0
+      + (
+        torch.rand(batch_size, 1, 1, dtype=history_u.dtype, device=history_u.device)
+        * 2.0
+        - 1.0
+      )
+      * scale_jitter
+    )
+    out[:, :, 0:3] = out[:, :, 0:3] * ang_scale
+    if self.byol_gravity_tilt_std > 0.0:
+      gravity_noise = torch.randn_like(out[:, :, 3:6]) * (
+        self.byol_gravity_tilt_std * strength
+      )
+      out[:, :, 3:6] = F.normalize(out[:, :, 3:6] + gravity_noise, dim=-1)
+    return out
+
+  def _clamp_byol_history(self, history_u: torch.Tensor) -> torch.Tensor:
+    out = history_u.clone()
+    out[:, :, 0:3] = out[:, :, 0:3].clamp(-5.0, 5.0)
+    out[:, :, 3:6] = F.normalize(out[:, :, 3:6], dim=-1)
+    out[:, :, 6:18] = out[:, :, 6:18].clamp(-3.0, 3.0)
+    out[:, :, 18:30] = out[:, :, 18:30].clamp(-5.0, 5.0)
+    out[:, :, 30:42] = out[:, :, 30:42].clamp(-2.0, 2.0)
+    return out
+
   def _policy_beta_embed(
     self,
     beta_embed: torch.Tensor,
@@ -634,6 +1006,19 @@ class _TerrainActorBackbone(nn.Module):
       estimated_beta_embed = beta_hat_prob @ self.beta_embedding.weight
       keep_fraction = torch.ones((), dtype=beta_embed.dtype, device=beta_embed.device)
       return estimated_beta_embed, keep_fraction
+    if beta_source == "scheduled":
+      if beta_hat_logits is None:
+        raise ValueError("beta_source='scheduled' requires beta_hat_logits.")
+      beta_hat_prob = torch.softmax(beta_hat_logits, dim=-1)
+      estimated_beta_embed = beta_hat_prob @ self.beta_embedding.weight
+      ratio = float(min(max(self.privileged_beta_ratio, 0.0), 1.0))
+      mixed_beta_embed = ratio * beta_embed + (1.0 - ratio) * estimated_beta_embed
+      keep_fraction = torch.as_tensor(
+        ratio,
+        dtype=beta_embed.dtype,
+        device=beta_embed.device,
+      )
+      return mixed_beta_embed, keep_fraction
     if beta_source != "observation":
       raise ValueError(f"Unsupported terrain beta_source: {beta_source!r}")
     if (
@@ -660,6 +1045,138 @@ class _TerrainActorBackbone(nn.Module):
       out = out * keep.to(out.dtype)
     return out
 
+  def _augment_history_u_view(
+    self,
+    history_u: torch.Tensor,
+    *,
+    strength: float,
+    use_truncation: bool,
+    use_downsample: bool,
+    use_geometry: bool,
+  ) -> torch.Tensor:
+    out = self._apply_byol_noise(history_u, strength=strength)
+    if use_geometry:
+      out = self._apply_geometry_scaling(out, strength=strength)
+    if use_truncation:
+      out = self._apply_temporal_truncation(out, strength=strength)
+    if use_downsample:
+      out = self._apply_temporal_downsample(out, strength=strength)
+    if self.byol_aug_dropout > 0.0:
+      keep = torch.rand_like(out) > self.byol_aug_dropout
+      out = out * keep.to(out.dtype)
+    return self._clamp_byol_history(out)
+
+  def _byol_augmented_views(self, history_u: torch.Tensor) -> list[torch.Tensor]:
+    strong_ratio = self._byol_strong_aug_ratio()
+    views: list[torch.Tensor] = []
+    weak_count = min(self.byol_weak_views, self.byol_num_views)
+    for idx in range(weak_count):
+      views.append(
+        self._augment_history_u_view(
+          history_u,
+          strength=0.25,
+          use_truncation=idx % 2 == 1,
+          use_downsample=False,
+          use_geometry=idx % 2 == 0,
+        )
+      )
+    remaining = self.byol_num_views - len(views)
+    strong_count = min(self.byol_strong_views, remaining)
+    for idx in range(strong_count):
+      views.append(
+        self._augment_history_u_view(
+          history_u,
+          strength=strong_ratio,
+          use_truncation=True,
+          use_downsample=idx % 2 == 0,
+          use_geometry=idx % 2 == 1,
+        )
+      )
+    while len(views) < self.byol_num_views:
+      views.append(self._augment_history_u(history_u))
+    return views
+
+  def _byol_relation_loss(
+    self,
+    online_proj: torch.Tensor,
+    target_proj: torch.Tensor,
+  ) -> torch.Tensor:
+    if not self.byol_relation_enabled or online_proj.shape[0] < 2:
+      return online_proj.sum() * 0.0
+    temperature = max(self.byol_relation_temperature, 1.0e-4)
+    online = F.normalize(online_proj, dim=-1)
+    target = F.normalize(target_proj.detach(), dim=-1)
+    online_logits = online @ online.transpose(0, 1) / temperature
+    target_logits = target @ target.transpose(0, 1) / temperature
+    eye = torch.eye(
+      online_logits.shape[0],
+      dtype=torch.bool,
+      device=online_logits.device,
+    )
+    online_logits = online_logits.masked_fill(eye, -1.0e9)
+    target_logits = target_logits.masked_fill(eye, -1.0e9)
+    target_prob = torch.softmax(target_logits, dim=-1)
+    online_log_prob = torch.log_softmax(online_logits, dim=-1)
+    return F.kl_div(online_log_prob, target_prob, reduction="batchmean")
+
+  def _byol_variance_loss(self, projections: torch.Tensor) -> torch.Tensor:
+    if projections.shape[0] < 2 or self.byol_variance_weight <= 0.0:
+      return projections.sum() * 0.0
+    std = torch.sqrt(projections.var(dim=0, unbiased=False) + 1.0e-4)
+    return F.relu(self.byol_variance_target_std - std).mean()
+
+  def _byol_multi_view_loss(
+    self,
+    history_u: torch.Tensor,
+  ) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    int,
+    float,
+  ]:
+    views = self._byol_augmented_views(history_u)
+    online_proj: list[torch.Tensor] = []
+    online_pred: list[torch.Tensor] = []
+    for view in views:
+      u_ssl = self._encode_u_ssl(view)
+      proj = self.online_projector(u_ssl)
+      online_proj.append(proj)
+      online_pred.append(self.online_predictor(proj))
+    with torch.no_grad():
+      target_proj = [
+        self.target_projector(self._target_encode_u_ssl(view)) for view in views
+      ]
+
+    pair_loss = history_u.sum() * 0.0
+    pair_count = 0
+    for src_idx, pred in enumerate(online_pred):
+      for dst_idx, target in enumerate(target_proj):
+        if src_idx == dst_idx:
+          continue
+        pair_loss = pair_loss + self._cosine_loss(pred, target)
+        pair_count += 1
+    pair_loss = pair_loss / max(pair_count, 1)
+
+    online_stack = torch.stack(online_proj, dim=0).mean(dim=0)
+    target_stack = torch.stack(target_proj, dim=0).mean(dim=0)
+    relation_loss = self._byol_relation_loss(online_stack, target_stack)
+    variance_loss = self._byol_variance_loss(torch.cat(online_proj, dim=0))
+    total = (
+      pair_loss
+      + self.byol_relation_weight * relation_loss
+      + self.byol_variance_weight * variance_loss
+    )
+    return (
+      total,
+      pair_loss,
+      relation_loss,
+      variance_loss,
+      len(views),
+      self._byol_strong_aug_ratio(),
+    )
+
   @staticmethod
   def _cosine_loss(pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
     pred_n = F.normalize(pred, dim=-1)
@@ -674,6 +1191,12 @@ class _TerrainActorBackbone(nn.Module):
 
   def set_privileged_context_ratio(self, ratio: float) -> None:
     self.privileged_context_ratio = float(min(max(ratio, 0.0), 1.0))
+
+  def set_privileged_beta_ratio(self, ratio: float) -> None:
+    self.privileged_beta_ratio = float(min(max(ratio, 0.0), 1.0))
+
+  def set_update_count(self, update_count: int) -> None:
+    self.current_update_count = int(max(update_count, 0))
 
   def _base_policy_input(
     self,
@@ -730,7 +1253,7 @@ class _TerrainActorBackbone(nn.Module):
     latent: torch.Tensor,
     *,
     critic_obs: torch.Tensor | None = None,
-    beta_source: str = "observation",
+    beta_source: str = "scheduled",
     force_unknown_beta: bool = False,
   ) -> _TerrainBackboneOutput:
     history, current = self._reshape_history(latent)
@@ -827,6 +1350,11 @@ class _TerrainActorBackbone(nn.Module):
         dtype=context.dtype,
         device=context.device,
       ),
+      privileged_beta_ratio=torch.as_tensor(
+        self.privileged_beta_ratio,
+        dtype=context.dtype,
+        device=context.device,
+      ),
       privileged_context_available=privileged_context_available,
       teacher_context_error=teacher_context_error,
     )
@@ -844,6 +1372,9 @@ class _TerrainActorBackbone(nn.Module):
   def forward_estimated_beta(self, latent: torch.Tensor) -> torch.Tensor:
     return self._forward_impl(latent, beta_source="estimated").mean
 
+  def forward_observed_beta(self, latent: torch.Tensor) -> torch.Tensor:
+    return self._forward_impl(latent, beta_source="observation").mean
+
   def beta_hat_logits(self, latent: torch.Tensor) -> torch.Tensor:
     return self._forward_impl(latent).beta_hat_logits
 
@@ -858,8 +1389,8 @@ class _TerrainActorBackbone(nn.Module):
     out = self._forward_impl(latent, critic_obs=critic_obs)
     beta_hat_prob = torch.softmax(out.beta_hat_logits, dim=-1)
     beta_hat_confidence, beta_hat_id = torch.max(beta_hat_prob, dim=-1)
-    return out.mean, {
-      "estimator": torch.cat((out.z1_hat, out.z2_hat), dim=-1),
+    aux_outputs = {
+      "estimator": torch.cat((out.z2_hat, out.z3_hat), dim=-1),
       "z1_hat": out.z1_hat,
       "z2_hat": out.z2_hat,
       "z3_hat": out.z3_hat,
@@ -878,6 +1409,7 @@ class _TerrainActorBackbone(nn.Module):
       "beta_hat_id": beta_hat_id,
       "beta_hat_confidence": beta_hat_confidence,
       "privileged_context_ratio": out.privileged_context_ratio,
+      "privileged_beta_ratio": out.privileged_beta_ratio,
       "privileged_context_available": out.privileged_context_available,
       "teacher_context_error": out.teacher_context_error,
       "gate_logits": out.gate_logits,
@@ -885,6 +1417,25 @@ class _TerrainActorBackbone(nn.Module):
       "base_mean": out.base_mean,
       "residual_mean": out.residual_mean,
     }
+    height_map_target = self._height_map_target(critic_obs)
+    if height_map_target is not None:
+      z2_target, height_recon, height_scan_target = height_map_target
+      aux_outputs = {
+        **aux_outputs,
+        "height_map_z2_target": z2_target,
+        "height_map_recon": height_recon,
+        "height_scan_target": height_scan_target,
+      }
+    contact_latent_target = self._contact_latent_target(critic_obs)
+    if contact_latent_target is not None:
+      z3_target, contact_logits, contact_bits = contact_latent_target
+      aux_outputs = {
+        **aux_outputs,
+        "z3_contact_target": z3_target,
+        "z3_contact_logits": contact_logits,
+        "z3_contact_bits": contact_bits,
+      }
+    return out.mean, aux_outputs
 
   def gate_logits(self, latent: torch.Tensor) -> torch.Tensor:
     return self._forward_impl(latent).gate_logits
@@ -912,8 +1463,13 @@ class _TerrainActorBackbone(nn.Module):
     loss_est_z2 = zero
     loss_est_z3 = zero
     loss_est_b = zero
+    loss_height_recon = zero
+    loss_contact_recon = zero
+    height_map_target = self._height_map_target(critic_obs_flat)
+    contact_latent_target = self._contact_latent_target(critic_obs_flat)
     if targets is not None:
-      loss_est_z1 = F.mse_loss(out.z1_hat, targets["z1"].detach())
+      if self.dims.z1_dim > 0:
+        loss_est_z1 = F.mse_loss(out.z1_hat, targets["z1"].detach())
       loss_est_z2 = F.mse_loss(out.z2_hat, targets["z2"].detach())
       loss_est_z3 = F.mse_loss(out.z3_hat, targets["z3"].detach())
       loss_est_b = F.mse_loss(out.b_hat, targets["b"].detach())
@@ -923,17 +1479,26 @@ class _TerrainActorBackbone(nn.Module):
         + float(self.estimator_loss_weights.get("z3", 1.0)) * loss_est_z3
         + float(self.estimator_loss_weights.get("b", 1.0)) * loss_est_b
       )
+    if height_map_target is not None:
+      z2_target, height_recon, height_scan_target = height_map_target
+      del z2_target
+      loss_height_recon = F.mse_loss(height_recon, height_scan_target.detach())
+    if contact_latent_target is not None:
+      z3_target, contact_logits, contact_bits = contact_latent_target
+      del z3_target
+      loss_contact_recon = F.binary_cross_entropy_with_logits(
+        contact_logits,
+        contact_bits.detach(),
+      )
 
-    aug1 = self._augment_history_u(history_u)
-    aug2 = self._augment_history_u(history_u)
-    u1 = self._encode_u_ssl(aug1)
-    u2 = self._encode_u_ssl(aug2)
-    pred1 = self.online_predictor(self.online_projector(u1))
-    pred2 = self.online_predictor(self.online_projector(u2))
-    with torch.no_grad():
-      target1 = self.target_projector(self._target_encode_u_ssl(aug1))
-      target2 = self.target_projector(self._target_encode_u_ssl(aug2))
-    loss_byol = self._cosine_loss(pred1, target2) + self._cosine_loss(pred2, target1)
+    (
+      loss_byol,
+      loss_byol_pair,
+      loss_byol_relation,
+      loss_byol_variance,
+      byol_num_views,
+      byol_strong_aug_ratio,
+    ) = self._byol_multi_view_loss(history_u)
 
     enc_t = self.obs_dynamics_encoder(self._select_obs_dyn(current))
     with torch.no_grad():
@@ -1026,6 +1591,8 @@ class _TerrainActorBackbone(nn.Module):
     scale_context_u_decorr = float((loss_scales or {}).get("context_u_decorr", 1.0))
     scale_beta_consistency = float((loss_scales or {}).get("beta_consistency", 1.0))
     scale_beta_hat = float((loss_scales or {}).get("beta_hat", 1.0))
+    scale_height_recon = float((loss_scales or {}).get("height_recon", 1.0))
+    scale_contact_recon = float((loss_scales or {}).get("contact_recon", 1.0))
     scale_u_reg = float((loss_scales or {}).get("u_reg", 1.0))
     weighted = (
       scale_est * float(self.loss_weights.get("est", 1.0)) * loss_est
@@ -1039,12 +1606,21 @@ class _TerrainActorBackbone(nn.Module):
       * float(self.loss_weights.get("beta_consistency", 0.0))
       * loss_beta_consistency
       + scale_beta_hat * float(self.loss_weights.get("beta_hat", 0.1)) * loss_beta_hat
+      + scale_height_recon
+      * float(self.loss_weights.get("height_recon", 0.0))
+      * loss_height_recon
+      + scale_contact_recon
+      * float(self.loss_weights.get("contact_recon", 0.0))
+      * loss_contact_recon
       + scale_u_reg * float(self.loss_weights.get("u_reg", 1.0e-4)) * loss_u_reg
     )
 
     metrics = {
       "aux/est": loss_est,
       "aux/byol": loss_byol,
+      "aux/byol_pair": loss_byol_pair,
+      "aux/byol_relation": loss_byol_relation,
+      "aux/byol_variance": loss_byol_variance,
       "aux/next": loss_next,
       "aux/gate": loss_gate,
       "aux/gate_balance": loss_gate_balance,
@@ -1059,6 +1635,8 @@ class _TerrainActorBackbone(nn.Module):
       "aux/u_dyn_ssl_decorr": loss_u_dyn_ssl_decorr,
       "aux/beta_consistency": loss_beta_consistency,
       "aux/beta_hat": loss_beta_hat,
+      "aux/height_recon": loss_height_recon,
+      "aux/contact_recon": loss_contact_recon,
       "aux/weighted": weighted,
       "aux_scale/est": torch.as_tensor(scale_est, device=obs_flat.device),
       "aux_scale/byol": torch.as_tensor(scale_byol, device=obs_flat.device),
@@ -1081,6 +1659,14 @@ class _TerrainActorBackbone(nn.Module):
         device=obs_flat.device,
       ),
       "aux_scale/beta_hat": torch.as_tensor(scale_beta_hat, device=obs_flat.device),
+      "aux_scale/height_recon": torch.as_tensor(
+        scale_height_recon,
+        device=obs_flat.device,
+      ),
+      "aux_scale/contact_recon": torch.as_tensor(
+        scale_contact_recon,
+        device=obs_flat.device,
+      ),
       "aux_scale/u_reg": torch.as_tensor(scale_u_reg, device=obs_flat.device),
       "terrain/gate_entropy": gate_entropy,
       "terrain/gate_max_prob": out.gate.max(dim=-1).values.mean(),
@@ -1093,6 +1679,20 @@ class _TerrainActorBackbone(nn.Module):
       "terrain/z2_hat_norm": _mean_l2_norm(out.z2_hat),
       "terrain/z3_hat_norm": _mean_l2_norm(out.z3_hat),
       "terrain/b_hat_norm": _mean_l2_norm(out.b_hat),
+      "terrain/height_recon_mse": loss_height_recon,
+      "terrain/contact_recon_bce": loss_contact_recon,
+      "terrain/byol_num_views": torch.as_tensor(
+        float(byol_num_views),
+        device=obs_flat.device,
+      ),
+      "terrain/byol_strong_aug_ratio": torch.as_tensor(
+        byol_strong_aug_ratio,
+        device=obs_flat.device,
+      ),
+      "terrain/byol_relation_weight": torch.as_tensor(
+        self.byol_relation_weight,
+        device=obs_flat.device,
+      ),
       "terrain/u_norm": _mean_l2_norm(out.u),
       "terrain/u_dyn_norm": _mean_l2_norm(out.u_dyn),
       "terrain/u_ssl_norm": _mean_l2_norm(out.u_ssl),
@@ -1101,6 +1701,7 @@ class _TerrainActorBackbone(nn.Module):
       "terrain/u_dyn_feature_norm": _mean_l2_norm(out.u_dyn_features),
       "terrain/u_ssl_feature_norm": _mean_l2_norm(out.u_ssl_features),
       "terrain/privileged_context_ratio": out.privileged_context_ratio,
+      "terrain/privileged_beta_ratio": out.privileged_beta_ratio,
       "terrain/privileged_context_available": out.privileged_context_available,
       "terrain/teacher_context_mse": out.teacher_context_error,
       "terrain/context_u_corr_abs": (context_u_dyn_corr_abs + context_u_ssl_corr_abs)
@@ -1141,6 +1742,24 @@ class _TerrainActorBackbone(nn.Module):
           "terrain/est_z2_mse": loss_est_z2,
           "terrain/est_z3_mse": loss_est_z3,
           "terrain/est_b_mse": loss_est_b,
+        }
+      )
+    if height_map_target is not None:
+      z2_target, height_recon, height_scan_target = height_map_target
+      metrics.update(
+        {
+          "terrain/height_map_z2_target_norm": _mean_l2_norm(z2_target),
+          "terrain/height_map_recon_abs": height_recon.abs().mean(),
+          "terrain/height_scan_target_abs": height_scan_target.abs().mean(),
+        }
+      )
+    if contact_latent_target is not None:
+      z3_target, contact_logits, contact_bits = contact_latent_target
+      metrics.update(
+        {
+          "terrain/contact_z3_target_norm": _mean_l2_norm(z3_target),
+          "terrain/contact_bit_rate": contact_bits.mean(),
+          "terrain/contact_recon_prob": torch.sigmoid(contact_logits).mean(),
         }
       )
     return weighted, _detach_metrics(metrics)
@@ -1264,6 +1883,12 @@ class TerrainActorModel(MLPModel):
   def set_privileged_context_ratio(self, ratio: float) -> None:
     self.terrain_backbone.set_privileged_context_ratio(ratio)
 
+  def set_privileged_beta_ratio(self, ratio: float) -> None:
+    self.terrain_backbone.set_privileged_beta_ratio(ratio)
+
+  def set_update_count(self, update_count: int) -> None:
+    self.terrain_backbone.set_update_count(update_count)
+
   def as_jit(self) -> _TerrainInferenceModule:
     return _TerrainInferenceModule(self)
 
@@ -1282,6 +1907,7 @@ class _TerrainInferenceModule(nn.Module):
     self.obs_normalizer = copy.deepcopy(model.obs_normalizer)
     self.backbone = copy.deepcopy(model.terrain_backbone)
     self.backbone.set_privileged_context_ratio(0.0)
+    self.backbone.set_privileged_beta_ratio(0.0)
     if model.distribution is not None:
       self.deterministic_output = model.distribution.as_deterministic_output_module()
     else:
@@ -1296,6 +1922,10 @@ class _TerrainInferenceModule(nn.Module):
   def forward_estimated_beta(self, x: torch.Tensor) -> torch.Tensor:
     x = self.obs_normalizer(x)
     return self.deterministic_output(self.backbone.forward_estimated_beta(x))
+
+  def forward_observed_beta(self, x: torch.Tensor) -> torch.Tensor:
+    x = self.obs_normalizer(x)
+    return self.deterministic_output(self.backbone.forward_observed_beta(x))
 
   def beta_hat_prob(self, x: torch.Tensor) -> torch.Tensor:
     x = self.obs_normalizer(x)
@@ -1354,6 +1984,12 @@ class TerrainCriticModel(nn.Module):
       raise ValueError(f"Unsupported terrain critic_mode: {self.critic_mode!r}")
     self.critic_obs_dim = int(obs["critic"].shape[-1]) if "critic" in obs.keys() else 0
     self.slices = terrain_policy_cfg.get("slices", {})
+    self.height_map_enabled = bool(
+      terrain_policy_cfg.get("height_map", {}).get("enabled", True)
+    )
+    self.contact_latent_enabled = bool(
+      terrain_policy_cfg.get("contact_latent", {}).get("enabled", True)
+    )
     self.obs_groups = obs_groups[obs_set]
     self.obs_normalization = obs_normalization
     self.obs_normalizer: nn.Module
@@ -1381,7 +2017,6 @@ class TerrainCriticModel(nn.Module):
       )
     return torch.cat(
       (
-        _slice_tensor(critic_obs, self.slices.get("z1_target"), name="z1_target"),
         _slice_tensor(critic_obs, self.slices.get("z2_target"), name="z2_target"),
         _slice_tensor(critic_obs, self.slices.get("z3_target"), name="z3_target"),
         _slice_tensor(critic_obs, self.slices.get("b_target"), name="b_target"),

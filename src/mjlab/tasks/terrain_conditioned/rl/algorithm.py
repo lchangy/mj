@@ -36,6 +36,68 @@ _STAGE_RATIO = {
   "student": 0.0,
 }
 _VALID_LEARNING_STAGES = {"auto", "privileged", "annealing", "student"}
+_TENSORBOARD_LOG_KEYS = frozenset(
+  {
+    "value",
+    "surrogate",
+    "entropy",
+    "learning_rate",
+    "schedule/gate_temperature",
+    "schedule/residual_scale",
+    "schedule/privileged_context_ratio",
+    "schedule/privileged_beta_ratio",
+    "schedule/learning_phase",
+    "terrain/aux_loss",
+    "aux/est",
+    "aux/byol",
+    "aux/byol_pair",
+    "aux/byol_relation",
+    "aux/byol_variance",
+    "aux/next",
+    "aux/gate",
+    "aux/gate_balance",
+    "aux/gate_beta_balance",
+    "aux/context_u_decorr",
+    "aux/u_dyn_ssl_decorr",
+    "aux/beta_consistency",
+    "aux/beta_hat",
+    "aux/height_recon",
+    "aux/contact_recon",
+    "terrain/est_z2_mse",
+    "terrain/est_z3_mse",
+    "terrain/est_b_mse",
+    "terrain/height_recon_mse",
+    "terrain/contact_recon_bce",
+    "terrain/contact_bit_rate",
+    "terrain/byol_strong_aug_ratio",
+    "terrain/teacher_context_mse",
+    "terrain/context_u_corr_abs",
+    "terrain/u_dyn_ssl_corr_abs",
+    "terrain/beta_keep_fraction",
+    "terrain/beta_hat_acc",
+    "terrain/beta_hat_confidence",
+    "terrain/beta_hat_entropy",
+    "terrain/gate_entropy",
+    "terrain/gate_max_prob",
+    "terrain/gate_min_load",
+    "terrain/gate_max_load",
+    "terrain/gate_dead_expert_count",
+    "terrain/gate_beta_mi",
+    "terrain/gate_effective_experts",
+    "terrain/gate_specialization_score",
+    "terrain/action_mean_abs",
+    "terrain/base_action_norm",
+    "terrain/residual_action_norm",
+  }
+)
+
+
+def _is_tensorboard_log_key(key: str) -> bool:
+  if key in _TENSORBOARD_LOG_KEYS:
+    return True
+  if key.startswith("terrain/gate_expert_") and key.endswith("_mean"):
+    return True
+  return key.startswith("terrain/beta_") and key.endswith("_frac")
 
 
 class TerrainPPO(PPO):
@@ -191,7 +253,9 @@ class TerrainPPO(PPO):
     )
     actor.set_gate_temperature(gate_temperature)
     actor.set_residual_scale(residual_scale)
+    actor.set_update_count(self.update_count)
     privileged_context_ratio = self._privileged_context_ratio()
+    privileged_beta_ratio = self._privileged_beta_ratio()
     phase = (
       self.learning_stage
       if self.learning_stage != "auto"
@@ -199,10 +263,12 @@ class TerrainPPO(PPO):
     )
     self.current_learning_phase = phase
     actor.set_privileged_context_ratio(privileged_context_ratio)
+    actor.set_privileged_beta_ratio(privileged_beta_ratio)
     return {
       "schedule/gate_temperature": gate_temperature,
       "schedule/residual_scale": residual_scale,
       "schedule/privileged_context_ratio": privileged_context_ratio,
+      "schedule/privileged_beta_ratio": privileged_beta_ratio,
       "schedule/learning_phase": _PHASE_IDS[phase],
     }
 
@@ -219,6 +285,19 @@ class TerrainPPO(PPO):
       float(self.terrain_policy_cfg.get("privileged_context_initial_ratio", 0.0)),
     )
 
+  def _privileged_beta_ratio(self) -> float:
+    if self.learning_stage in _STAGE_RATIO:
+      return _STAGE_RATIO[self.learning_stage]
+    if self.learning_stage == "annealing":
+      return self._annealing_beta_ratio()
+    return self._linear_schedule_value(
+      cast(
+        Mapping[str, Any] | None,
+        self.terrain_policy_cfg.get("privileged_beta_schedule"),
+      ),
+      float(self.terrain_policy_cfg.get("privileged_beta_initial_ratio", 1.0)),
+    )
+
   def _annealing_stage_ratio(self) -> float:
     schedule = self.terrain_policy_cfg.get("privileged_context_schedule")
     if not isinstance(schedule, Mapping):
@@ -227,6 +306,21 @@ class TerrainPPO(PPO):
       schedule.get(
         "initial",
         self.terrain_policy_cfg.get("privileged_context_initial_ratio", 0.0),
+      )
+    )
+    final = float(schedule.get("final", initial))
+    duration = max(int(schedule.get("duration_updates", 1)), 1)
+    progress = min(max(self.update_count / duration, 0.0), 1.0)
+    return initial + progress * (final - initial)
+
+  def _annealing_beta_ratio(self) -> float:
+    schedule = self.terrain_policy_cfg.get("privileged_beta_schedule")
+    if not isinstance(schedule, Mapping):
+      return float(self.terrain_policy_cfg.get("privileged_beta_initial_ratio", 1.0))
+    initial = float(
+      schedule.get(
+        "initial",
+        self.terrain_policy_cfg.get("privileged_beta_initial_ratio", 1.0),
       )
     )
     final = float(schedule.get("final", initial))
@@ -401,11 +495,15 @@ class TerrainPPO(PPO):
       "value": mean_value_loss / num_updates,
       "surrogate": mean_surrogate_loss / num_updates,
       "entropy": mean_entropy / num_updates,
+      "learning_rate": self.learning_rate,
     }
     for key, value in aux_sums.items():
       loss_dict[key] = value / num_updates
     loss_dict.update(schedule_metrics)
     loss_dict["terrain/aux_loss"] = loss_dict.get("aux/weighted", 0.0)
+    loss_dict = {
+      key: value for key, value in loss_dict.items() if _is_tensorboard_log_key(key)
+    }
 
     self.storage.clear()
     self._clear_aux_storage()

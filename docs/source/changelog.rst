@@ -42,6 +42,21 @@ Changed
 - ``Mjlab-Go2-Terrain-Conditioned`` training now uses terrain-aware velocity
   command curriculum, flat-only wrench disturbance curriculum, and broader
   physics domain randomization.
+- ``Mjlab-Go2-Terrain-Conditioned`` now schedules both privileged context and
+  terrain beta conditioning toward estimated student inputs, reaches velocity
+  and wrench curriculum stages within the default training horizon, and writes
+  transfer-learning checkpoints split into backbone, heads, normalization, and
+  config state.
+- ``Mjlab-Go2-Terrain-Conditioned`` now trains the z2 terrain estimator against
+  a latent encoded from the full privileged height-scan matrix, with a
+  reconstruction auxiliary loss to keep the latent terrain-informative.
+- ``Mjlab-Go2-Terrain-Conditioned`` now replaces the z1 context slot with a
+  24-dimensional z3 body-contact latent trained from semantic contact bits and
+  a contact reconstruction auxiliary loss.
+- ``Mjlab-Go2-Terrain-Conditioned`` BYOL representation learning now uses four
+  augmented proprioception views with Gaussian and bias noise, temporal
+  truncation, geometry scaling, downsampling, batch-relation matching, and a
+  variance anti-collapse regularizer.
 
 Fixed
 ^^^^^

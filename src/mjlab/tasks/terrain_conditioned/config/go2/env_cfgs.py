@@ -27,6 +27,8 @@ from mjlab.tasks.velocity.mdp import UniformVelocityCommandCfg
 from mjlab.tasks.velocity.velocity_env_cfg import make_velocity_env_cfg
 
 ACTOR_HISTORY_LEN = 8
+CURRICULUM_MEDIUM_STEP = 300 * 24
+CURRICULUM_HARD_STEP = 900 * 24
 
 
 def _replace_observations(
@@ -34,7 +36,11 @@ def _replace_observations(
   history_len: int,
   command_name: str,
   height_sensor_name: str,
-  contact_sensor_name: str,
+  feet_contact_sensor_name: str,
+  thigh_contact_sensor_name: str,
+  shank_contact_sensor_name: str,
+  trunk_contact_sensor_name: str,
+  self_collision_sensor_name: str,
 ) -> None:
   actor_terms = {
     "policy": ObservationTermCfg(
@@ -53,14 +59,20 @@ def _replace_observations(
       func=mdp.terrain_height_scan,
       params={"sensor_name": height_sensor_name},
     ),
-    "z1_target": ObservationTermCfg(func=mdp.z1_target, params={"z_dim": 8}),
     "z2_target": ObservationTermCfg(
       func=mdp.z2_target,
       params={"sensor_name": height_sensor_name, "z_dim": 8},
     ),
     "z3_target": ObservationTermCfg(
       func=mdp.z3_target,
-      params={"sensor_name": contact_sensor_name, "z_dim": 16},
+      params={
+        "z_dim": 24,
+        "feet_sensor_name": feet_contact_sensor_name,
+        "thigh_sensor_name": thigh_contact_sensor_name,
+        "shank_sensor_name": shank_contact_sensor_name,
+        "trunk_sensor_name": trunk_contact_sensor_name,
+        "self_collision_sensor_name": self_collision_sensor_name,
+      },
     ),
     "base_velocity_target": ObservationTermCfg(func=mdp.base_velocity_target),
   }
@@ -181,7 +193,11 @@ def unitree_go2_terrain_conditioned_env_cfg(
     history_len=history_len,
     command_name="twist",
     height_sensor_name="terrain_scan",
-    contact_sensor_name=feet_ground_cfg.name,
+    feet_contact_sensor_name=feet_ground_cfg.name,
+    thigh_contact_sensor_name=thigh_ground_cfg.name,
+    shank_contact_sensor_name=shank_ground_cfg.name,
+    trunk_contact_sensor_name=trunk_ground_cfg.name,
+    self_collision_sensor_name=self_collision_cfg.name,
   )
 
   cfg.commands["twist"] = mdp.TerrainAwareVelocityCommandCfg(
@@ -349,7 +365,7 @@ def unitree_go2_terrain_conditioned_env_cfg(
           nonflat_ang_vel_z=(-0.5, 0.5),
         ),
         mdp.VelocityRangeStage(
-          step=5000 * 24,
+          step=CURRICULUM_MEDIUM_STEP,
           flat_lin_vel_x=(-1.4, 1.8),
           flat_lin_vel_y=(-1.0, 1.0),
           flat_ang_vel_z=(-1.4, 1.4),
@@ -358,7 +374,7 @@ def unitree_go2_terrain_conditioned_env_cfg(
           nonflat_ang_vel_z=(-0.8, 0.8),
         ),
         mdp.VelocityRangeStage(
-          step=10000 * 24,
+          step=CURRICULUM_HARD_STEP,
           flat_lin_vel_x=(-2.2, 2.4),
           flat_lin_vel_y=(-1.4, 1.4),
           flat_ang_vel_z=(-2.2, 2.2),
@@ -376,12 +392,12 @@ def unitree_go2_terrain_conditioned_env_cfg(
       "wrench_stages": [
         mdp.WrenchStage(step=0, force_range=(0.0, 0.0), torque_range=(0.0, 0.0)),
         mdp.WrenchStage(
-          step=5000 * 24,
+          step=CURRICULUM_MEDIUM_STEP,
           force_range=(-8.0, 8.0),
           torque_range=(-0.8, 0.8),
         ),
         mdp.WrenchStage(
-          step=10000 * 24,
+          step=CURRICULUM_HARD_STEP,
           force_range=(-16.0, 16.0),
           torque_range=(-1.6, 1.6),
         ),
