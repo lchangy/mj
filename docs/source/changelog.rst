@@ -16,6 +16,8 @@ Added
   enabled, the noise amplitude scales with difficulty (flat at 0, full
   ``noise_range`` at 1) so the terrain progresses in a curriculum. Defaults to
   ``False``, preserving the previous difficulty-independent behavior.
+- Added the ``Mjlab-Go2-Terrain-Conditioned`` task with Go2 asset support,
+  terrain beta observations, and a terrain-conditioned RSL-RL configuration.
 - Added material domain randomization functions for MuJoCo Warp RGB rendering:
   ``dr.mat_emission``, ``dr.mat_specular``, ``dr.mat_shininess``, and
   ``dr.mat_texrepeat``.
@@ -37,6 +39,9 @@ Changed
   heights. Rings are colored by height (like the other terrains) and the outer
   border matches the ring height.
 - Terrain generation no longer prints timing information to stdout.
+- ``Mjlab-Go2-Terrain-Conditioned`` training now uses terrain-aware velocity
+  command curriculum, flat-only wrench disturbance curriculum, and broader
+  physics domain randomization.
 
 Fixed
 ^^^^^
